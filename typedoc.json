@@ -14,7 +14,7 @@
   "validation": {
     "notExported": false
   },
-  "sourceLinkTemplate": "https://github.com/journee-live/ojin/blob/{gitRevision}/{path}#L{line}",
+  "sourceLinkTemplate": "https://github.com/ojinai/js-sdk/blob/{gitRevision}/{path}#L{line}",
   "tsconfig": "tsconfig.json",
   "includeVersion": true,
   "readme": "README.md",
