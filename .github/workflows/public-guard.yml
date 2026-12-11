@@ -87,7 +87,7 @@ jobs:
           out = subprocess.run(["git", "log", "-p", "-U0", "--diff-merges=first-parent", "--no-color", "--format=@@C %h"] + args,
                                capture_output=True, text=True, errors="replace").stdout
           c = path = ""; ln = 0; in_hunk = False
-          for raw in out.splitlines():
+          for raw in out.split("\n"):
               if in_hunk and raw[:1] in ("+", "-", " ", "\\"):
                   if raw.startswith("+"):
                       check(path, ln, raw[1:], " (commit %s)" % c); ln += 1
@@ -110,7 +110,7 @@ jobs:
       - name: Empty-setting check
         run: |
           python3 - <<'PY'
-          import ast, io, os, re, subprocess, sys, tokenize
+          import ast, bisect, io, os, re, subprocess, sys, tokenize
           ALLOW = re.compile(r"public-guard:\s*allow\s+\S")
           MAX_BYTES = 2_000_000
 
@@ -128,7 +128,7 @@ jobs:
               for path, data in files.items():
                   if not ENV_FILE.match(path.rsplit("/", 1)[-1]):
                       continue
-                  for raw in data.decode("utf-8", "replace").splitlines():
+                  for raw in data.decode("utf-8", "replace").split("\n"):
                       m = ENV_EMPTY.match(raw)
                       if m and not ALLOW.search(raw):
                           keys.setdefault(m.group(1), []).append(path)
@@ -137,7 +137,7 @@ jobs:
 
           def _strip_js_comments(text):
               """Blank out // and /* */ comments (strings kept), preserving offsets and newlines."""
-              tok = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/""", re.S)
+              tok = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*)|//[^\n]*|/\*.*?\*/""", re.S)
               return tok.sub(lambda m: m.group(0) if m.group(1) else re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
@@ -186,13 +186,15 @@ jobs:
                           found = []
                   else:
                       code = _strip_js_comments(text)
+                      starts = [i for i, ch in enumerate(code) if ch == "\n"]
                       for m in JS_READ.finditer(code):
                           key = m.group(1) or m.group(2)
-                          if not scope.get(key) or re.match(r"(null|undefined|\"\"|'')\s*[;,)\s]*$", code[m.end():].split("\n", 1)[0].strip()):
+                          if not scope.get(key) or re.match(r"(null|undefined|\"\"|'')\s*[;,)\s]*$", code[m.end():(code.find("\n", m.end()) if code.find("\n", m.end()) >= 0 else len(code))].strip()):
                               continue
-                          found.append((code.count("\n", 0, m.start()) + 1, key))
+                          found.append((bisect.bisect_left(starts, m.start()) + 1, key))
+                  lines = text.split("\n") if found else []
                   for ln, key in found:
-                      if ALLOW.search(text.splitlines()[ln - 1]):
+                      if ALLOW.search(lines[ln - 1]):
                           continue
                       fix = ('os.getenv("%s") or <default>' % key) if py else ("process.env.%s || <default>" % key)
                       hits.append("%s:%d: env-empty-default %s (%s has an uncommented empty %s=, which defeats the fallback; "
