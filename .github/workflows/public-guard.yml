@@ -50,9 +50,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gl" && tar -xzf gitleaks.tgz -C "$RUNNER_TEMP/gl" gitleaks
           range="${{ steps.range.outputs.range }}"
           if [ -n "$range" ]; then
-            "$RUNNER_TEMP/gl/gitleaks" git --log-opts="$range" --redact --no-banner --exit-code 1 .
+            "$RUNNER_TEMP/gl/gitleaks" git --log-opts="--diff-merges=first-parent $range" --redact --no-banner --exit-code 1 .
           else
-            "$RUNNER_TEMP/gl/gitleaks" git --redact --no-banner --exit-code 1 .
+            "$RUNNER_TEMP/gl/gitleaks" git --log-opts="--all --diff-merges=first-parent" --redact --no-banner --exit-code 1 .
           fi
 
       - name: Pattern check
@@ -84,16 +84,19 @@ jobs:
                   if rx.search(text):
                       hits.append("%s:%s: %s%s" % (path, line, n, ref))
           args = [rng] if rng else ["--all"]
-          out = subprocess.run(["git", "log", "-p", "-U0", "--no-color", "--format=@@C %h"] + args,
+          out = subprocess.run(["git", "log", "-p", "-U0", "--diff-merges=first-parent", "--no-color", "--format=@@C %h"] + args,
                                capture_output=True, text=True, errors="replace").stdout
-          c = path = ""; ln = 0
+          c = path = ""; ln = 0; in_hunk = False
           for raw in out.splitlines():
-              if raw.startswith("@@C "): c = raw[4:]
+              if in_hunk and raw[:1] in ("+", "-", " ", "\\"):
+                  if raw.startswith("+"):
+                      check(path, ln, raw[1:], " (commit %s)" % c); ln += 1
+                  continue
+              if raw.startswith("@@C "): c = raw[4:]; in_hunk = False
+              elif raw.startswith("diff "): in_hunk = False
               elif raw.startswith("+++ "): path = raw[6:] if raw.startswith("+++ b/") else raw[4:]
               elif raw.startswith("@@"):
-                  m = re.match(r"@@ -\S+ \+(\d+)", raw); ln = int(m.group(1)) if m else 0
-              elif raw.startswith("+") and not raw.startswith("+++"):
-                  check(path, ln, raw[1:], " (commit %s)" % c); ln += 1
+                  m = re.match(r"@@ -\S+ \+(\d+)", raw); ln = int(m.group(1)) if m else 0; in_hunk = True
           seen = []
           for h in hits:
               if h not in seen:
@@ -107,7 +110,7 @@ jobs:
       - name: Empty-setting check
         run: |
           python3 - <<'PY'
-          import os, re, subprocess, sys
+          import ast, io, os, re, subprocess, sys, tokenize
           ALLOW = re.compile(r"public-guard:\s*allow\s+\S")
           MAX_BYTES = 2_000_000
 
@@ -132,15 +135,35 @@ jobs:
               return keys
 
 
-          def _py_unsafe(line, m):
-              rest = line[m.end():]
-              if re.match(r"(None|\"\"|'')\s*\)", rest):
-                  return False  # explicit None or empty default: nothing to defeat
-              depth, i = 1, 0
-              while i < len(rest) and depth:
-                  depth += {"(": 1, ")": -1}.get(rest[i], 0)
-                  i += 1
-              return not re.match(r"\s*or\b", rest[i:])  # `os.getenv("X", "d") or "d"` is the safe form
+          def _strip_js_comments(text):
+              """Blank out // and /* */ comments (strings kept), preserving offsets and newlines."""
+              tok = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/""", re.S)
+              return tok.sub(lambda m: m.group(0) if m.group(1) else re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+          def _py_unsafe_reads(text, scope):
+              """Yield (line, key) for getenv/environ.get reads of an empty-example key that lack a trailing `or`."""
+              toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                      if t.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT)]
+              for i, t in enumerate(toks):
+                  if t.type != tokenize.NAME or t.string not in ("getenv", "get"):
+                      continue
+                  if t.string == "get" and not (i >= 2 and toks[i - 1].string == "." and toks[i - 2].string == "environ"):
+                      continue
+                  if i + 3 >= len(toks) or toks[i + 1].string != "(" or toks[i + 2].type != tokenize.STRING or toks[i + 3].string != ",":
+                      continue
+                  key = ast.literal_eval(toks[i + 2].string)
+                  if not isinstance(key, str) or not scope.get(key):
+                      continue
+                  j = i + 4
+                  if j + 1 < len(toks) and toks[j].string in ("None", "\"\"", "''") and toks[j + 1].string == ")":
+                      continue  # explicit None or empty default: nothing to defeat
+                  depth = 1
+                  while j < len(toks) and depth:
+                      depth += {"(": 1, ")": -1}.get(toks[j].string, 0) if toks[j].type == tokenize.OP else 0
+                      j += 1
+                  if not (j < len(toks) and toks[j].type == tokenize.NAME and toks[j].string == "or"):
+                      yield t.start[0], key
 
 
           def env_default_hits(files):
@@ -154,18 +177,26 @@ jobs:
                   py = path.endswith(".py")
                   # an example file only governs code in its own folder tree
                   scope = {k: [e for e in v if "/" not in e or path.startswith(e.rsplit("/", 1)[0] + "/")] for k, v in keys.items()}
-                  for ln, raw in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-                      if ALLOW.search(raw):
+                  text = data.decode("utf-8", "replace")
+                  found = []
+                  if py:
+                      try:
+                          found = list(_py_unsafe_reads(text, scope))
+                      except (tokenize.TokenError, SyntaxError, IndentationError):
+                          found = []
+                  else:
+                      code = _strip_js_comments(text)
+                      for m in JS_READ.finditer(code):
+                          key = m.group(1) or m.group(2)
+                          if not scope.get(key) or re.match(r"(null|undefined|\"\"|'')\s*[;,)\s]*$", code[m.end():].split("\n", 1)[0].strip()):
+                              continue
+                          found.append((code.count("\n", 0, m.start()) + 1, key))
+                  for ln, key in found:
+                      if ALLOW.search(text.splitlines()[ln - 1]):
                           continue
-                      for m in (PY_READ if py else JS_READ).finditer(raw):
-                          key = m.group(1) if py else (m.group(1) or m.group(2))
-                          if not scope.get(key) or (py and not _py_unsafe(raw, m)):
-                              continue
-                          if not py and re.match(r"(null|undefined|\"\"|'')\s*[;,)\s]*$", raw[m.end():].strip()):
-                              continue
-                          fix = ('os.getenv("%s") or <default>' % key) if py else ("process.env.%s || <default>" % key)
-                          hits.append("%s:%d: env-empty-default %s (%s has an uncommented empty %s=, which defeats the fallback; "
-                                      "use `%s`, or comment the example line out)" % (path, ln, key, scope[key][0], key, fix))
+                      fix = ('os.getenv("%s") or <default>' % key) if py else ("process.env.%s || <default>" % key)
+                      hits.append("%s:%d: env-empty-default %s (%s has an uncommented empty %s=, which defeats the fallback; "
+                                  "use `%s`, or comment the example line out)" % (path, ln, key, scope[key][0], key, fix))
               return hits
           # --- env-defaults check (END) ---
 
