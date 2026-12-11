@@ -73,7 +73,7 @@
   ],
   "author": "Journee",
   "license": "Apache-2.0",
-  "homepage": "https://github.com/journee-live/ojin",
+  "homepage": "https://github.com/ojinai/js-sdk",
   "publishConfig": {
     "tag": "next",
     "access": "public"
