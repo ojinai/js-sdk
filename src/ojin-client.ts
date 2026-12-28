@@ -613,6 +613,10 @@ export class OjinClient {
   /**
    * Interrupt the current in-progress interaction.
    *
+   * Messages still waiting in the client-side throttle queue are dropped (their
+   * promises resolve) and the cancel is sent at once, so audio queued for the
+   * interrupted turn cannot outlive it.
+   *
    * Convenience wrapper around
    * `sendMessage(new OjinCancelInteractionMessage())`.
    */
@@ -1169,6 +1173,10 @@ export class OjinClient {
    * budget is exhausted the message is pushed onto `_throttlePending` and the
    * returned Promise resolves once the message is eventually dispatched (or
    * rejects if the connection closes in the interim).
+   *
+   * A cancel never waits for budget: it drops everything still pending and is
+   * dispatched immediately. A RATE_LIMITED retry of a cancel also skips the
+   * queue but leaves it intact, because by then it may hold the next turn.
    */
   private _throttledDispatch(message: OjinClientMessage, isRetry = false): Promise<void> {
     if (this._maxRequestsPerSecond === Infinity) {
@@ -1179,8 +1187,13 @@ export class OjinClient {
     const now = Date.now();
     this._pruneThrottleWindow(now);
 
-    if (this._throttleTimestamps.length < this._maxRequestsPerSecond) {
-      // Budget available — send immediately and record the timestamp.
+    const isCancel = message instanceof OjinCancelInteractionMessage;
+    if (isCancel && !isRetry) {
+      for (const entry of this._throttlePending.splice(0)) entry.resolve();
+    }
+
+    if (isCancel || this._throttleTimestamps.length < this._maxRequestsPerSecond) {
+      // Budget available (or a cancel) — send immediately and record the timestamp.
       this._throttleTimestamps.push(now);
       this._dispatchMessage(message, isRetry);
       return Promise.resolve();

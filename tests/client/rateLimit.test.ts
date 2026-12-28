@@ -8,12 +8,14 @@
  *  - connection.opened resets the throttle budget to 0 so that every new
  *    transport connection starts with a full budget (not inheriting exhausted
  *    budget from the previous connection).
+ *  - interrupt() drops messages still waiting in the throttle queue and is sent
+ *    at once; messages sent after it still follow the budget.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { WebSocket as WS } from "ws";
 import { WebSocketServer } from "ws";
-import { OjinClient, OjinTextInputMessage } from "../../src/index.js";
+import { OjinClient, OjinErrorCode, OjinTextInputMessage } from "../../src/index.js";
 import { MessageType } from "../../src/protocol/session-messages.js";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -237,6 +239,62 @@ describe("maxRequestsPerSecond throttle", () => {
     // a short round-trip window (not a 1-second throttle delay).
     await waitUntil(() => receivedCount >= afterFirstBatch + RPS, 500);
     expect(receivedCount).toBe(afterFirstBatch + RPS);
+
+    await client.close();
+  });
+
+  // ── Test 4: interrupt() does not wait behind throttled audio ──────────────
+  //
+  // With 30 chunks sent at once, 6 leave and 24 wait. interrupt() must drop
+  // those 24 and arrive inside the same window. If the server rate-limits the
+  // cancel, its retry must not drop the next turn, which is queued by then.
+
+  it.each([
+    { name: "cancel accepted", rejectCancel: false },
+    { name: "cancel rate-limited once", rejectCancel: true },
+  ])("interrupt() drops throttled audio and is sent at once — $name", {
+    timeout: 5000,
+  }, async ({ rejectCancel }) => {
+    const cancel = MessageType.CancelInteraction;
+    const received: string[] = [];
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (data: Buffer, isBinary) => {
+        // Audio payload is the tail of the binary frame: 1 = old turn, 2 = new.
+        const kind = isBinary ? `turn ${data[data.length - 1]}` : JSON.parse(`${data}`).type;
+        if (rejectCancel && kind === cancel && !received.includes(cancel)) {
+          ws.send(
+            JSON.stringify({
+              type: MessageType.ErrorResponse,
+              payload: { code: OjinErrorCode.RateLimited, message: "", timestamp: Date.now() },
+            }),
+          );
+        }
+        received.push(kind);
+      });
+      ws.send(sessionReadyFrame());
+    });
+
+    const client = makeClient(); // default maxRequestsPerSecond: 6
+    await client.connect();
+    await waitUntil(() => client.isServerReady);
+
+    const oldTurn = Array.from({ length: 30 }, () => client.sendAudio(new Uint8Array(640).fill(1)));
+    await waitUntil(() => received.length === 6);
+
+    const interrupted = client.interrupt();
+    const newTurn = client.sendAudio(new Uint8Array(640).fill(2));
+
+    // Well inside the 1 000 ms window: only a cancel that skips the queue arrives.
+    await waitUntil(() => received.includes(cancel), 500);
+    await Promise.all([...oldTurn, interrupted, newTurn]);
+    await waitUntil(() => received.includes("turn 2"));
+
+    expect(received).toEqual([
+      ...Array(6).fill("turn 1"),
+      ...Array(rejectCancel ? 2 : 1).fill(cancel),
+      "turn 2",
+    ]);
 
     await client.close();
   });
