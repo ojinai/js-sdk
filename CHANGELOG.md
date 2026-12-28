@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- `interrupt()` no longer waits behind audio held by the client-side throttle.
+  Queued messages are dropped (their promises resolve) and the cancel is sent at
+  once, as in the Python SDK.
+
 ## [1.0.0-rc] - 2026-04-23
 
 Initial public release candidate for `@ojinai/js-sdk`.
